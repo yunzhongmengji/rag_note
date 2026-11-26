@@ -83,10 +83,11 @@ class VectorStoreService:
             VectorStoreService._initialized = True
 
     def _init_chroma(self, persist_dir: str):
-        self.vectors_store = Chroma(
-            collection_name=chroma_config['collection_name'],
+        from app.db.chroma_client import create_chroma_store
+
+        self.vectors_store = create_chroma_store(
+            collection_name=chroma_config["collection_name"],
             embedding_function=self._get_embed_model(),
-            persist_directory=persist_dir,
         )
         self.md5_store = MD5Store()
         self.hybrid_retriever = HybridRetriever(self.vectors_store)
@@ -94,9 +95,10 @@ class VectorStoreService:
 
     @staticmethod
     def _get_embed_model():
-        """从后台初始化管理器获取 embed_model"""
-        from app.core.background_init import init_manager
-        return init_manager.embed_model
+        """统一经由 app.core.clients 获取全局唯一 embed_model 单例"""
+        from app.core.clients import get_embed_model
+
+        return get_embed_model()
 
     async def get_bm25_retriever(self, user_id: str = None):
         return await self.hybrid_retriever.get_bm25_retriever(user_id)
@@ -104,8 +106,17 @@ class VectorStoreService:
     async def _get_all_documents(self) -> list[Document]:
         return await self.hybrid_retriever._get_all_documents()
 
-    async def get_retriever(self, query: str = None, user_id: str = None):
-        return await self.hybrid_retriever.get_retriever(query, user_id)
+    async def get_retriever(
+        self,
+        query: str = None,
+        user_id: str = None,
+        *,
+        use_hybrid: bool = True,
+        top_k: int | None = None,
+    ):
+        return await self.hybrid_retriever.get_retriever(
+            query, user_id, use_hybrid=use_hybrid, top_k=top_k
+        )
 
     @staticmethod
     async def get_dynamic_weights(query: str = None):
@@ -176,8 +187,11 @@ class VectorStoreService:
                 )
                 logger.info(f"【向量数据库】已删除用户 {user_id} 中文件 {filename} 对应的文档")
 
-            # 删除该文档对应的 PDF 提取图片目录
+            # 删除该文档对应的 PDF 提取图片目录与轻量图谱数据
             delete_image_directory(user_id, md5_to_delete)
+            from app.rag.graph.graph_store import user_graph_store
+
+            user_graph_store.remove_document(user_id, md5_to_delete)
 
             return True
 
@@ -209,8 +223,11 @@ class VectorStoreService:
                 )
                 logger.info(f"【向量数据库】已删除用户 {user_id} 中MD5为 {md5_to_delete} 的文档")
 
-            # 清理磁盘上该用户的 PDF 提取图片
+            # 清理磁盘上该用户的 PDF 提取图片与轻量图谱数据
             delete_image_directory(user_id, md5_to_delete)
+            from app.rag.graph.graph_store import user_graph_store
+
+            user_graph_store.remove_document(user_id, md5_to_delete)
 
             return True
 

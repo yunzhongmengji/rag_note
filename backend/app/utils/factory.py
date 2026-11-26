@@ -199,13 +199,6 @@ class VisionModelFactory(BaseModelFactory):
             raise ValueError(f"不支持的VISION_MODEL_TYPE: {vision_type}，可选值: ALIYUN, OLLAMA")
 
 
-class RerankerModelFactory(BaseModelFactory):
-    """重排序模型工厂 - 已废弃，使用CrossEncoder模型"""
-    def generator(self) -> Embeddings | BaseChatModel | None:
-        """生成模型"""
-        return None
-
-
 chat_model = None
 embed_model = None
 reranker_model = None

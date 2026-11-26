@@ -3,7 +3,7 @@ import vue from '@vitejs/plugin-vue'
 
 // https://vite.dev/config/
 const BACKEND_TARGET = process.env.VITE_BACKEND_TARGET || 'http://127.0.0.1:8000';
-const USER_TARGET = process.env.VITE_USER_TARGET || 'http://127.0.0.1:8001';
+const USER_TARGET = process.env.VITE_USER_TARGET || BACKEND_TARGET;
 
 export default defineConfig({
   plugins: [vue()],
@@ -55,12 +55,16 @@ export default defineConfig({
         target: BACKEND_TARGET,
         changeOrigin: true
       },
-      // 用户相关接口代理到8001端口
+      // 用户与静态媒体接口统一代理到 FastAPI (8000)
       '/user': {
         target: USER_TARGET,
         changeOrigin: true
       },
       '/file': {
+        target: USER_TARGET,
+        changeOrigin: true
+      },
+      '/media': {
         target: USER_TARGET,
         changeOrigin: true
       },

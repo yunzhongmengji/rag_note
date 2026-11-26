@@ -19,21 +19,6 @@ class SessionResponse(BaseModel):
     history: list[tuple[str, str]]
 
 
-class AgentStep(BaseModel):
-    """Agent执行步骤模型"""
-    thought: str | None = None
-    tool: str | None = None
-    tool_input: dict | None = None
-    tool_output: str | None = None
-
-
-class AgentResponse(BaseModel):
-    """Agent响应模型"""
-    response: str
-    session_id: str
-    steps: list[AgentStep] | None = None
-
-
 class RAGResponse(BaseModel):
     """RAG检索响应模型"""
     response: str
@@ -183,3 +168,84 @@ class PageRequest(BaseModel):
     page_size: int = 20
     category: str | None = None
     tag: str | None = None
+
+
+class AsyncUploadResponse(BaseModel):
+    """异步文档上传响应模型"""
+    task_id: str
+    md5: str
+    filename: str
+    status: str
+    message: str
+
+
+class DocumentTaskResponse(BaseModel):
+    """异步文档入库任务状态模型"""
+    task_id: str
+    user_id: str
+    md5: str
+    filename: str
+    status: str
+    progress: int
+    chunk_count: int = 0
+    graph_nodes: int = 0
+    graph_edges: int = 0
+    error_message: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class DocumentTaskListResponse(BaseModel):
+    """用户异步任务列表响应模型"""
+    tasks: list[DocumentTaskResponse]
+    total_count: int
+
+
+class GraphStatsResponse(BaseModel):
+    """用户知识图谱统计模型"""
+    user_id: str
+    node_count: int
+    edge_count: int
+    top_entities: list[dict] = []
+    graph_json_exists: bool = False
+    graphml_exists: bool = False
+
+
+class GraphSubgraphResponse(BaseModel):
+    """用户知识图谱子图检索响应模型"""
+    query: str
+    nodes: list[dict] = []
+    edges: list[dict] = []
+    triples: list[str] = []
+
+
+class SessionCreateRequest(BaseModel):
+    """创建新对话会话请求模型"""
+    title: str | None = "新的对话"
+
+
+class SessionCreateResponse(BaseModel):
+    """创建新对话会话响应模型"""
+    session_id: str
+    user_id: str
+    title: str
+
+
+class ConfirmActionRequest(BaseModel):
+    """LangGraph 人工确认恢复执行请求模型"""
+    session_id: str
+    approved: bool
+    feedback: str | None = None
+    modified_title: str | None = None
+    modified_content: str | None = None
+
+
+class AutocompleteRequest(BaseModel):
+    """内联补全请求模型"""
+    context: str
+
+
+class AssistRequest(BaseModel):
+    """写作辅助请求模型"""
+    content: str
+    action: str = "continue"

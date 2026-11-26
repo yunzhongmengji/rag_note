@@ -1,8 +1,19 @@
+"""
+统一 FastAPI JWT 认证与密码哈希工具：
+- 兼容 Django PBKDF2-SHA256 存量密码格式（pbkdf2_sha256$<iterations>$<salt>$<b64hash>）
+- 统一 HS256 JWT 签发、解析、Redis 黑名单撤销与 user_id 强校验
+"""
+
+import base64
+import hashlib
+import hmac
 import json
 import os
+import secrets
+import time
+import uuid
 from typing import Any
 
-import requests
 from dotenv import load_dotenv
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -13,42 +24,96 @@ from app.db.redis_config import connect_redis, set_redis_cache
 
 load_dotenv()
 
-# Django JWT配置
-SECRET_KEY = os.getenv("SECRET_KEY")
-ALGORITHM = os.getenv("ALGORITHM")
+SECRET_KEY = os.getenv("SECRET_KEY") or os.getenv("JWT_SECRET_KEY") or "dev_default_secret_key"
+ALGORITHM = os.getenv("ALGORITHM", "HS256")
+TOKEN_EXPIRE_SECONDS = int(os.getenv("JWT_EXPIRE_SECONDS", "86400"))
 
-# 创建Bearer认证方案
 security = HTTPBearer()
 
 
-def decode_django_jwt(token: str) -> dict[str, Any] | None:
-    """解析Django生成的JWT token
+def hash_password(password: str, iterations: int = 260000) -> str:
+    """生成兼容 Django PBKDF2-SHA256 格式的密码哈希"""
+    salt = secrets.token_urlsafe(12)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), iterations)
+    b64_hash = base64.b64encode(dk).decode("ascii")
+    return f"pbkdf2_sha256${iterations}${salt}${b64_hash}"
 
-    Args:
-        token: JWT token字符串
 
-    Returns:
-        解析后的payload，如果解析失败返回None
-    """
+def verify_password(password: str, encoded: str) -> bool:
+    """校验 PBKDF2-SHA256 密码哈希（兼容 Django 存量密码）"""
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        return payload
+        algorithm, iter_str, salt, stored_hash = encoded.split("$", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt.encode("utf-8"), int(iter_str)
+        )
+        computed = base64.b64encode(dk).decode("ascii")
+        return hmac.compare_digest(computed, stored_hash)
+    except Exception:
+        return False
+
+
+def create_access_token(
+    user_id: str,
+    username: str = "",
+    email: str = "",
+    expires_seconds: int = TOKEN_EXPIRE_SECONDS,
+) -> tuple[str, int]:
+    """签发符合全局契约（含 user_id, jti, iat, exp）的 HS256 JWT Token"""
+    now = int(time.time())
+    exp = now + expires_seconds
+    payload = {
+        "user_id": user_id,
+        "username": username,
+        "email": email,
+        "iat": now,
+        "exp": exp,
+        "jti": str(uuid.uuid4()),
+    }
+    token = jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+    return token, exp
+
+
+def decode_django_jwt(token: str, verify_exp: bool = True) -> dict[str, Any] | None:
+    """解析 JWT Token（保留函数名兼容全仓引用）"""
+    try:
+        return jwt.decode(
+            token,
+            SECRET_KEY,
+            algorithms=[ALGORITHM],
+            options={"verify_exp": verify_exp},
+        )
     except JWTError:
         return None
 
 
+async def blacklist_token(token: str) -> None:
+    """将 JWT 加入 Redis 黑名单（TTL 为剩余有效期）"""
+    payload = decode_django_jwt(token, verify_exp=False)
+    if not payload or not payload.get("jti"):
+        return
+    jti = payload["jti"]
+    exp = int(payload.get("exp", 0))
+    ttl = max(60, exp - int(time.time())) if exp > int(time.time()) else TOKEN_EXPIRE_SECONDS
+    try:
+        redis_client = await connect_redis()
+        await redis_client.setex(f":1:blacklist:{jti}", ttl, "1")
+    except Exception as e:
+        logger.warning(f"【JWT黑名单】写入 Redis 失败: {e}")
+
+
+async def clear_user_cache(user_id: str) -> None:
+    """清除 Redis 用户详情缓存"""
+    try:
+        redis_client = await connect_redis()
+        await redis_client.delete(f":1:user:{user_id}")
+    except Exception as e:
+        logger.warning(f"【用户缓存】清除 Redis 失败: {e}")
+
+
 async def get_current_user_id(credentials: HTTPAuthorizationCredentials = Depends(security)) -> str:
-    """从Django JWT中获取当前用户UUID
-
-    Args:
-        credentials: HTTP认证凭据
-
-    Returns:
-        用户的UUID
-
-    Raises:
-        HTTPException: 认证失败时抛出
-    """
+    """从 Bearer JWT 中提取并验证当前用户 user_id"""
     token = credentials.credentials
     payload = decode_django_jwt(token)
 
@@ -59,29 +124,23 @@ async def get_current_user_id(credentials: HTTPAuthorizationCredentials = Depend
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # 检查JWT是否在黑名单中
     jti = payload.get("jti")
     if jti:
-        redis_client = await connect_redis()
-        # 使用通配符查询所有可能的黑名单键格式
-        # 匹配任何前缀的blacklist键，如:1:blacklist:{jti}、blacklist:{jti}等
-        wildcard_pattern = f"*blacklist:{jti}"
+        try:
+            redis_client = await connect_redis()
+            if await redis_client.exists(f":1:blacklist:{jti}") or await redis_client.exists(f"blacklist:{jti}"):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Token has been revoked",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.warning(f"【JWT校验】Redis 黑名单检查异常（平滑降级放行）: {e}")
 
-        # 获取所有匹配的键
-        matching_keys = await redis_client.keys(wildcard_pattern)
-
-        # 如果有匹配的键，说明JWT在黑名单中
-        if matching_keys:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Token has been revoked",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-
-    # 从Django JWT中提取user_id（uuid）
-    user_id: str = payload.get("user_id")
-
-    if user_id is None:
+    user_id: str | None = payload.get("user_id")
+    if not user_id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Could not find user ID in token",
@@ -91,100 +150,39 @@ async def get_current_user_id(credentials: HTTPAuthorizationCredentials = Depend
     return user_id
 
 
-async def fetch_user_info_from_django_api(token: str, url: str) -> dict[str, Any] | None:
-    """从Django API获取用户信息
-
-    Args:
-        token: JWT token字符串
-
-    Returns:
-        用户信息字典，如果获取失败返回None
-    """
-
+async def get_user_info_from_redis(user_id: str, db=None) -> dict[str, Any] | None:
+    """优先从 Redis 读取用户信息，未命中时回源 MySQL user_service 表并回填缓存"""
+    key = f":1:user:{user_id}"
     try:
-        # 构建请求头
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json"
-        }
-        # 调用Django API
-        response = requests.get(
-            url=url,
-            headers=headers
-        )
-
-        if response.status_code == 200:
-            user_data = response.json()
-            logger.info("【debug】 从Django API获取用户信息成功", extra={"path": "auth_utils.fetch_user_info_from_django_api"})
-            return user_data
-        else:
-            logger.error(
-                f"【debug】 从Django API获取用户信息失败，status_code: {response.status_code}",
-                extra={"path": "auth_utils.fetch_user_info_from_django_api"},
-            )
-            return None
+        redis_client = await connect_redis()
+        cached = await redis_client.get(key)
+        if cached:
+            return json.loads(cached)
     except Exception as e:
-        logger.error(f"【debug】 调用Django API时出错: {str(e)}", extra={"path": "auth_utils.fetch_user_info_from_django_api"})
+        logger.warning(f"【用户缓存】读取 Redis 失败: {e}")
+
+    if db is None:
         return None
 
+    from sqlalchemy import select
 
-async def get_user_info_from_redis(user_id: str, credentials: HTTPAuthorizationCredentials):
-    """从Redis中获取用户信息
+    from app.models.user import User
 
-    Args:
-        user_id: 用户ID
-        credentials: HTTP认证凭据
+    result = await db.execute(select(User).where(User.uuid == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        return None
 
-    Returns:
-        用户信息
-    """
-    redis_client = await connect_redis()
-    key = f":1:user:{user_id}"
-
-    try:
-        # 从Redis中获取用户信息
-        user_info = await redis_client.get(key)
-        if user_info is None:
-            # 降级调用django查询用户信息
-            user_data = await fetch_user_info_from_django_api(credentials.credentials, os.getenv("DJANGO_API_URL") + "/user/detail/")
-            if user_data:
-                # 将用户信息存入Redis，设置过期时间为1小时
-                await set_redis_cache(
-                    key,
-                    user_data,
-                    expire=3600
-                )
-                user_info = user_data
-        else:
-            # 如果从Redis中获取到数据，尝试将其解析为字典
-            try:
-
-                user_info = json.loads(user_info)
-            except json.JSONDecodeError:
-                # 如果解析失败，删除旧数据并重新获取
-                await redis_client.delete(key)
-                user_data = await fetch_user_info_from_django_api(credentials.credentials, os.getenv("DJANGO_API_URL") + "/user/detail/")
-                if user_data:
-                    await set_redis_cache(
-                        key,
-                        user_data,
-                        expire=3600
-                    )
-                    user_info = user_data
-                else:
-                    user_info = None
-    except UnicodeDecodeError:
-        # 处理解码错误，删除旧数据并重新获取
-        await redis_client.delete(key)
-        user_data = await fetch_user_info_from_django_api(credentials.credentials, os.getenv("DJANGO_API_URL") + "/user/detail/")
-        if user_data:
-            await set_redis_cache(
-                key,
-                user_data,
-                expire=3600
-            )
-            user_info = user_data
-        else:
-            user_info = None
-
+    user_info = {
+        "id": user.uuid,
+        "username": user.username,
+        "email": user.email,
+        "avatar": user.avatar,
+        "telephone": user.telephone,
+        "gender": user.gender,
+        "bio": user.bio,
+        "create_time": user.date_joined.isoformat() if user.date_joined else None,
+        "last_login": user.last_login.isoformat() if user.last_login else None,
+    }
+    await set_redis_cache(key, user_info, expire=3600)
     return user_info

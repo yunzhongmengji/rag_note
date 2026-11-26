@@ -59,22 +59,16 @@ class _BackgroundInitManager:
             logger.error(f"❌ 后台初始化失败: {e}", exc_info=True)
 
     async def _init_models(self):
-        """初始化 AI 模型"""
-        from app.utils.factory import ChatModelFactory, EmbedModelFactory, VisionModelFactory
+        """初始化 AI 模型（统一经由 app.core.clients 单例中心）"""
+        from app.core.clients import get_chat_model, get_embed_model, get_vision_model
 
-        self.chat_model = await asyncio.to_thread(
-            lambda: ChatModelFactory().generator()
-        )
+        self.chat_model = await asyncio.to_thread(get_chat_model)
         logger.info("✅ chat_model 初始化完成")
 
-        self.embed_model = await asyncio.to_thread(
-            lambda: EmbedModelFactory().generator()
-        )
+        self.embed_model = await asyncio.to_thread(get_embed_model)
         logger.info("✅ embed_model 初始化完成")
 
-        self.vision_model = await asyncio.to_thread(
-            lambda: VisionModelFactory().generator()
-        )
+        self.vision_model = await asyncio.to_thread(get_vision_model)
         logger.info("✅ vision_model 初始化完成")
 
         self.models_ready.set()
@@ -92,13 +86,14 @@ class _BackgroundInitManager:
         self.note_service_ready.set()
 
     async def _init_reranker(self):
-        """检查并初始化重排序模型（触发 torch 等重型框架加载）"""
-        from app.rag.reorder_service import ReorderService, check_and_download_reranker_model
+        """检查并初始化重排序模型（复用全局唯一 ReorderService 单例）"""
+        from app.core.clients import get_reorder_service
+        from app.rag.reorder_service import check_and_download_reranker_model
 
         await asyncio.to_thread(check_and_download_reranker_model)
         logger.info("✅ 重排序模型检查完成")
 
-        self.reorder_service = ReorderService()
+        self.reorder_service = get_reorder_service()
         logger.info("✅ ReorderService 初始化完成")
         self.reranker_ready.set()
 

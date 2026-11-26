@@ -13,6 +13,8 @@ from app.core.rate_limit import rate_limit
 from app.core.success_response import success_response
 from app.db.db_config import get_db
 from app.schemas.models import (
+    AssistRequest,
+    AutocompleteRequest,
     NoteCreate,
     NoteListResponse,
     NoteUpdate,
@@ -82,11 +84,6 @@ async def get_stats(
     return success_response(data=stats)
 
 
-class AutocompleteRequest(BaseModel):
-    """内联补全请求模型"""
-    context: str
-
-
 @note_router.post("/autocomplete")
 async def autocomplete(
     payload: AutocompleteRequest,
@@ -98,12 +95,6 @@ async def autocomplete(
     """
     result = await init_manager.note_service.autocomplete(payload.context)
     return success_response(data=result)
-
-
-class AssistRequest(BaseModel):
-    """写作辅助请求模型"""
-    content: str
-    action: str = "continue"
 
 
 @note_router.post("/assist/stream")

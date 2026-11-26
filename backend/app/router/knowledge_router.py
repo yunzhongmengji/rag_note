@@ -1,14 +1,21 @@
 import os
 
-from fastapi import Depends, File, HTTPException, UploadFile
+from fastapi import Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.routing import APIRouter
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rate_limit import rate_limit
 from app.core.success_response import success_response
+from app.db.db_config import get_db
 from app.router.knowledge_service import KnowledgeService, get_knowledge_service
 from app.schemas.models import (
+    AsyncUploadResponse,
     DocumentChunksResponse,
+    DocumentTaskListResponse,
+    DocumentTaskResponse,
+    GraphStatsResponse,
+    GraphSubgraphResponse,
     KnowledgeDocumentDetail,
     KnowledgeListResponse,
     MD5ListResponse,
@@ -26,36 +33,39 @@ knowledge_router = APIRouter(prefix="/knowledge", tags=["knowledge"])
 async def add_vector_single(
         file: UploadFile = File(...),
         user_id: str = Depends(get_current_user_id),
+        db: AsyncSession = Depends(get_db),
         knowledge_service: KnowledgeService = Depends(get_knowledge_service),
         _: None = Depends(rate_limit(limit=5, window=60))
 ):
-    """上传文件，将文件保存到向量数据库，仅支持TXT和PDF"""
-    filename = await knowledge_service.handle_add_vector_single(file, user_id)
-    return success_response(message=f"文件 {filename} 已成功上传并存储到向量数据库")
+    """上传单文件（统一派发至 Celery 异步解析、MD5 去重与 GraphRAG 队列）"""
+    result = await knowledge_service.handle_add_vector_single(file, user_id, db)
+    return success_response(message=result["message"], data=result)
 
 
 @knowledge_router.post("/add/multiple")
 async def add_vector_multiple(
-        files: list[UploadFile] = File(..., description="要上传的文件列表，仅支持PDF和TXT格式"),
+        files: list[UploadFile] = File(..., description="要上传的文件列表，支持PDF/DOCX/PPTX/MD/TXT"),
         user_id: str = Depends(get_current_user_id),
+        db: AsyncSession = Depends(get_db),
         knowledge_service: KnowledgeService = Depends(get_knowledge_service),
         _: None = Depends(rate_limit(limit=3, window=60))
 ):
-    """上传多个文件，将文件保存到向量数据库，仅支持TXT和PDF"""
-    filenames = await knowledge_service.handle_add_vector_multiple(files, user_id)
-    return success_response(message=f"文件 {filenames} 已成功上传并存储到向量数据库")
+    """上传多文件（统一派发至 Celery 异步解析队列）"""
+    results = await knowledge_service.handle_add_vector_multiple(files, user_id, db)
+    return success_response(message=f"已提交 {len(results)} 个文件至异步解析队列", data={"tasks": results})
 
 
 @knowledge_router.post("/add/multiple/stream")
 async def add_vector_multiple_stream(
         files: list[UploadFile] = File(..., description="要上传的文件列表，仅支持PDF、TXT、MD、PPTX、DOCX格式"),
         user_id: str = Depends(get_current_user_id),
+        db: AsyncSession = Depends(get_db),
         knowledge_service: KnowledgeService = Depends(get_knowledge_service),
         _: None = Depends(rate_limit(limit=3, window=60))
 ):
-    """上传多个文件，流式返回处理进度，仅支持TXT、PDF、MD、PPTX、DOCX"""
+    """上传多个文件，统一派发 Celery 异步队列并流式返回入队结果"""
     return StreamingResponse(
-        knowledge_service.handle_add_vector_multiple_stream(files, user_id),
+        knowledge_service.handle_add_vector_multiple_stream(files, user_id, db),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -250,3 +260,67 @@ async def serve_batch_images(
     """返回指定PDF的所有图片（单次请求，JSON + base64）"""
     result = await knowledge_service.handle_get_batch_images(user_id, md5)
     return success_response(data=result)
+
+
+@knowledge_router.post("/add/async", response_model=AsyncUploadResponse)
+async def add_vector_async(
+        file: UploadFile = File(..., description="支持 PDF、DOCX、PPTX、MD、TXT，异步解析并构建 GraphRAG"),
+        user_id: str = Depends(get_current_user_id),
+        db: AsyncSession = Depends(get_db),
+        knowledge_service: KnowledgeService = Depends(get_knowledge_service),
+        _: None = Depends(rate_limit(limit=10, window=60)),
+):
+    """
+    异步上传文档：
+    1. 计算文件内容 MD5 并按 (user_id, md5) 联合去重
+    2. 投递 Celery 异步解析（PDF多模态视觉/Word/PPTX）、向量化入库与 NetworkX 图谱构建
+    3. 立即返回 task_id，前端通过 GET /knowledge/task/{task_id} 轮询状态
+    """
+    result = await knowledge_service.handle_add_vector_async(file, user_id, db)
+    return success_response(message=result["message"], data=result)
+
+
+@knowledge_router.get("/task/{task_id}", response_model=DocumentTaskResponse)
+async def get_document_task_status(
+        task_id: str,
+        user_id: str = Depends(get_current_user_id),
+        db: AsyncSession = Depends(get_db),
+        knowledge_service: KnowledgeService = Depends(get_knowledge_service),
+):
+    """查询异步文档入库任务状态（进度、切片数、图谱实体/关系数及回滚错误信息）"""
+    task_info = await knowledge_service.handle_get_task_status(task_id, user_id, db)
+    return success_response(data=task_info)
+
+
+@knowledge_router.get("/tasks", response_model=DocumentTaskListResponse)
+async def list_document_tasks(
+        limit: int = Query(20, ge=1, le=100),
+        user_id: str = Depends(get_current_user_id),
+        db: AsyncSession = Depends(get_db),
+        knowledge_service: KnowledgeService = Depends(get_knowledge_service),
+):
+    """查询当前用户的异步入库任务列表"""
+    tasks = await knowledge_service.handle_list_tasks(user_id, db, limit=limit)
+    return success_response(data={"tasks": tasks, "total_count": len(tasks)})
+
+
+@knowledge_router.get("/graph/stats", response_model=GraphStatsResponse)
+async def get_user_graph_stats(
+        user_id: str = Depends(get_current_user_id),
+        knowledge_service: KnowledgeService = Depends(get_knowledge_service),
+):
+    """获取当前用户 NetworkX 轻量知识图谱统计信息"""
+    stats = await knowledge_service.handle_get_graph_stats(user_id)
+    return success_response(data=stats)
+
+
+@knowledge_router.get("/graph/subgraph", response_model=GraphSubgraphResponse)
+async def query_user_graph_subgraph(
+        q: str = Query(..., description="查询文本或实体关键词"),
+        hops: int = Query(1, ge=1, le=3),
+        user_id: str = Depends(get_current_user_id),
+        knowledge_service: KnowledgeService = Depends(get_knowledge_service),
+):
+    """按查询文本检索当前用户的 k-hop 实体关系子图"""
+    subgraph = await knowledge_service.handle_query_graph_subgraph(user_id, q, hops=hops)
+    return success_response(data=subgraph)

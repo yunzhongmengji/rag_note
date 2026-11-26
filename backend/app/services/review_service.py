@@ -129,16 +129,9 @@ class ReviewService:
             raw = response.content.strip()
             logger.debug(f"LLM 原始响应: {raw[:500]}")
 
-            # 尝试从 markdown 代码块中提取 JSON
-            if "```json" in raw:
-                raw = raw.split("```json")[1].split("```")[0].strip()
-            elif "```" in raw:
-                raw = raw.split("```")[1].split("```")[0].strip()
-            # 如果还有前置文本，找到第一个 { 开始解析
-            brace_start = raw.find("{")
-            if brace_start > 0:
-                raw = raw[brace_start:]
-            data = json.loads(raw)
+            from app.utils.text_utils import parse_llm_json
+
+            data = parse_llm_json(raw)
             logger.debug(f"解析后的JSON: {data}")
 
             return {

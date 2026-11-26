@@ -13,27 +13,14 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logger_handler import logger
+from app.db.chroma_client import create_chroma_store
 from app.models.note import Note
 from app.models.review_record import ReviewRecord
 from app.schemas.models import NoteCreate, NoteResponse, NoteUpdate
-from app.utils.config import chroma_config
-from app.utils.path_tool import get_abstract_path
 from app.utils.prompt_loader import load_prompt
+from app.utils.text_utils import extract_json_str
 
 NOTES_COLLECTION_NAME = "notes_collection"
-
-# 艾宾浩斯间隔重复数组（天）
-INTERVALS = [1, 2, 4, 7, 15, 30]
-
-
-def _get_next_interval(review_count: int) -> int:
-    """
-    根据回顾次数返回下一次回顾间隔天数。
-    超出预定义数组后固定使用 30 天间隔。
-    """
-    if review_count < len(INTERVALS):
-        return INTERVALS[review_count]
-    return INTERVALS[-1]
 
 
 class NoteService:
@@ -48,14 +35,11 @@ class NoteService:
 
     def __init__(self, embed_model=None):
         """
-        初始化 ChromaDB 笔记集合。复用现有 persist_directory 但使用独立 collection。
-        :param embed_model: 嵌入模型实例（后台初始化完成后传入）
+        初始化 ChromaDB 笔记集合，统一经由 app.db.chroma_client 工厂创建。
         """
-        persist_dir = get_abstract_path(chroma_config['persist_directory'])
-        self._notes_store = Chroma(
+        self._notes_store = create_chroma_store(
             collection_name=NOTES_COLLECTION_NAME,
             embedding_function=embed_model,
-            persist_directory=persist_dir,
         )
 
     @property
@@ -343,27 +327,7 @@ class NoteService:
 
     @staticmethod
     def _extract_json(text: str) -> str:
-        """
-        从 LLM 输出中提取 JSON 字符串。
-        处理以下情况：
-        - JSON 被 markdown 代码块包裹（```json ... ```）
-        - JSON 前面有文字描述
-        - JSON 后面有文字描述
-        """
-        import re
-
-        # 尝试匹配 markdown 代码块中的 JSON
-        match = re.search(r'```(?:json)?\s*\n(.*?)\n\s*```', text, re.DOTALL)
-        if match:
-            return match.group(1).strip()
-
-        # 尝试从第一个 { 到最后一个 } 提取 JSON
-        start = text.find('{')
-        end = text.rfind('}')
-        if start != -1 and end != -1 and end > start:
-            return text[start:end + 1]
-
-        return text
+        return extract_json_str(text)
 
     async def _auto_tag_and_review(self, note_id: str, user_id: str, content: str):
         """

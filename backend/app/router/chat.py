@@ -4,39 +4,92 @@ from fastapi import Depends
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRouter
 
-from app.agent.agent import get_agent_stream_response
+from app.agent.graph import stream_langgraph_agent, stream_langgraph_resume
 from app.core.rate_limit import rate_limit
 from app.core.success_response import success_response
 from app.router.chat_service import ChatService, get_router_service
-from app.schemas.models import QueryRequest, RAGRequest, RAGResponse, ReorderRequest, ReorderResponse, SessionResponse
+from app.schemas.models import (
+    ConfirmActionRequest,
+    QueryRequest,
+    RAGRequest,
+    RAGResponse,
+    ReorderRequest,
+    ReorderResponse,
+    SessionCreateRequest,
+    SessionCreateResponse,
+    SessionResponse,
+)
 from app.utils.auth_utils import get_current_user_id
 
 chat_router = APIRouter(prefix="/chat", tags=["chat"])
 
-'''
-定义一个聊天接口。
-用户发来 query 和可选 session_id。
-后端先检查用户身份，并做限流。
-如果没有 session_id，就新建一个。
-然后调用 Agent 流式生成回答。
-最后用 SSE 方式返回给前端。
-'''
+
+@chat_router.post("/session/create", response_model=SessionCreateResponse)
+async def create_session(
+    request: SessionCreateRequest | None = None,
+    user_id: str = Depends(get_current_user_id),
+    router_service: ChatService = Depends(get_router_service),
+):
+    """创建新的对话会话（严格绑定当前登录用户 user_id）"""
+    session_id = str(uuid.uuid4())
+    title = (request.title if request and request.title else "新的对话").strip()
+    await router_service.handle_get_session(session_id, user_id)
+    return success_response(
+        message="会话创建成功",
+        data=SessionCreateResponse(session_id=session_id, user_id=user_id, title=title),
+    )
+
+
 @chat_router.post("/agent/query/stream")
 async def query_stream(
-        request: QueryRequest,
-        user_id: str = Depends(get_current_user_id),
-        _: None = Depends(rate_limit(limit=10, window=60))
+    request: QueryRequest,
+    user_id: str = Depends(get_current_user_id),
+    _: None = Depends(rate_limit(limit=10, window=60, scope="agent_stream")),
 ):
-    """查询Agent流式响应"""
+    """
+    基于 LangGraph 状态图的流式问答接口（SSE）：
+    - 意图路由（知识问答/笔记整理/间隔复习/写作辅助）
+    - 双源检索（混合向量 + NetworkX 图谱）
+    - 敏感操作触发 interrupt 并推送人工确认事件
+    """
     session_id = request.session_id or str(uuid.uuid4())
 
     return StreamingResponse(
-        get_agent_stream_response(request.query, session_id, user_id),
-        media_type="text/event-stream", #声明这是SSE流
+        stream_langgraph_agent(request.query, session_id, user_id),
+        media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache", #禁止缓存，不要使用本地缓存，找后端要最新的
-            "Connection": "keep-alive" #保持长连接
-        }
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@chat_router.post("/agent/confirm/stream")
+async def confirm_agent_action_stream(
+    request: ConfirmActionRequest,
+    user_id: str = Depends(get_current_user_id),
+    _: None = Depends(rate_limit(limit=10, window=60, scope="agent_confirm")),
+):
+    """
+    人工确认（Human-in-the-loop）恢复执行接口（SSE）：
+    前端在收到 type=interrupt 事件后，携带 session_id 与 approved=true/false 调用此接口恢复 LangGraph 状态图。
+    """
+    return StreamingResponse(
+        stream_langgraph_resume(
+            session_id=request.session_id,
+            user_id=user_id,
+            approved=request.approved,
+            feedback=request.feedback,
+            modified_title=request.modified_title,
+            modified_content=request.modified_content,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
@@ -85,47 +138,34 @@ async def delete_session(session_id: str, user_id: str = Depends(get_current_use
     return success_response(message=f"Session {session_id} deleted successfully")
 
 
-'''定义一个获取所有 session_id 的接口。
-FastAPI 创建 ChatService。
-调用 handle_get_all_sessions()。
-返回系统里所有会话 ID。'''
 @chat_router.get("/sessions")
-async def get_all_sessions(router_service: ChatService = Depends(get_router_service)):
-    """获取所有会话ID"""
-    session_ids = await router_service.handle_get_all_sessions()
-    return success_response(data={"sessions": session_ids})
+async def get_all_sessions(
+    user_id: str = Depends(get_current_user_id),
+    router_service: ChatService = Depends(get_router_service),
+):
+    """获取当前登录用户的所有会话列表（严格按 user_id 隔离）"""
+    sessions = await router_service.handle_get_user_sessions(user_id, user_id)
+    return success_response(data={"sessions": sessions})
 
 
-'''定义一个获取某个用户会话列表的接口。
-URL 里传 user_id。
-后端通过 JWT 得到当前登录用户 current_user_id。
-然后调用 ChatService.handle_get_user_sessions(user_id, current_user_id)。
-在 service 里会检查：URL 里的 user_id 是否等于当前登录用户。
-如果不是本人，就返回 403 Forbidden。
-如果是本人，就返回这个用户的会话列表。'''
 @chat_router.get("/sessions/{user_id}")
 async def get_user_sessions(
     user_id: str,
     current_user_id: str = Depends(get_current_user_id),
     router_service: ChatService = Depends(get_router_service),
 ):
-    """获取用户所有会话ID"""
+    """获取用户所有会话列表"""
     session_ids = await router_service.handle_get_user_sessions(user_id, current_user_id)
     return success_response(data={"sessions": session_ids})
 
 
-'''定义一个重排序接口。
-用户传入一个 query 和一组 documents。
-后端先做限流。
-然后调用 ChatService.handle_reorder(query, documents)。
-底层会用 reranker 对这些文档重新打分排序。
-最后返回排序后的文档列表。'''
 @chat_router.post("/reorder", response_model=ReorderResponse)
 async def reorder_documents(
-        request: ReorderRequest,
-        router_service: ChatService = Depends(get_router_service),
-        _: None = Depends(rate_limit(limit=20, window=60))
+    request: ReorderRequest,
+    user_id: str = Depends(get_current_user_id),
+    router_service: ChatService = Depends(get_router_service),
+    _: None = Depends(rate_limit(limit=20, window=60, scope="reorder")),
 ):
-    """使用Ollama本地的嵌入模型对文档进行中文重排序"""
+    """文档重排序接口（需 JWT 鉴权与 Redis Lua 限流）"""
     sorted_docs = await router_service.handle_reorder(request.query, request.documents)
     return success_response(data=ReorderResponse(documents=sorted_docs))

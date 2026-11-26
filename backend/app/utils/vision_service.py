@@ -54,7 +54,17 @@ class VisionService:
     """
 
     def __init__(self, model=None):
+        self.enabled = os.getenv("VISION_ENABLED", "true").lower() == "true"
         self.model = model or init_manager.vision_model
+        # 在 Celery Worker 等独立进程中 init_manager 未执行后台启动，按需懒加载 VLM
+        if self.enabled and self.model is None:
+            try:
+                from app.utils.factory import VisionModelFactory
+
+                self.model = VisionModelFactory().generator()
+            except Exception as e:
+                logger.warning(f"【视觉服务】懒加载 VLM 失败，将降级为纯文本提取: {e}")
+                self.model = None
 
     def _is_ollama(self) -> bool:
         """检测当前使用的模型是否为 Ollama 本地部署模型"""
@@ -289,6 +299,8 @@ class VisionService:
 
     async def describe_page(self, image_path: str, existing_text: str = "") -> str:
         """异步单页视觉描述"""
+        if not self.enabled or self.model is None:
+            return existing_text if existing_text.strip() else ""
         if not os.path.exists(image_path):
             logger.error(f"【视觉服务】图片文件不存在: {image_path}")
             return ""
@@ -312,7 +324,9 @@ class VisionService:
             return ""
 
     def describe_page_sync(self, image_path: str, existing_text: str = "") -> str:
-        """同步单页视觉描述（用于 ThreadPoolExecutor 环境）"""
+        """同步单页视觉描述（用于 ThreadPoolExecutor / Celery Worker 环境）"""
+        if not self.enabled or self.model is None:
+            return existing_text if existing_text.strip() else ""
         if not os.path.exists(image_path):
             logger.error(f"【视觉服务】图片文件不存在: {image_path}")
             return ""
@@ -341,6 +355,11 @@ class VisionService:
         将多张页面图片一次性发送给视觉模型，要求按页分别描述。
         相比逐页调用，批量可以减少 HTTP 请求次数和 token 消耗（共享 prompt 前缀）。
         """
+        if not self.enabled or self.model is None:
+            return {
+                pn: existing_texts[i] if existing_texts[i].strip() else ""
+                for i, pn in enumerate(page_numbers)
+            }
         for path in image_paths:
             if not os.path.exists(path):
                 logger.error(f"【视觉服务·批量】图片文件不存在: {path}")
@@ -381,7 +400,12 @@ class VisionService:
         page_numbers: list[int],
         existing_texts: list[str],
     ) -> dict[int, str]:
-        """同步批量视觉描述（用于 ThreadPoolExecutor 环境）"""
+        """同步批量视觉描述（用于 ThreadPoolExecutor / Celery Worker 环境）"""
+        if not self.enabled or self.model is None:
+            return {
+                pn: existing_texts[i] if existing_texts[i].strip() else ""
+                for i, pn in enumerate(page_numbers)
+            }
         for path in image_paths:
             if not os.path.exists(path):
                 logger.error(f"【视觉服务·批量·同步】图片文件不存在: {path}")

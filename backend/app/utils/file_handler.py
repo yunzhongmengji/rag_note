@@ -129,19 +129,96 @@ async def txt_loader(file_path: str) -> list[Document]:
     # 所有编码都失败，返回空列表
     return []
 
+def _load_docx_with_python_docx(abs_file_path: str) -> list[Document]:
+    """使用 python-docx 解析 Word (.docx) 段落与表格，输出结构化 Markdown 文本"""
+    from docx import Document as DocxDocument
+
+    doc = DocxDocument(abs_file_path)
+    blocks: list[str] = []
+
+    for para in doc.paragraphs:
+        text = para.text.strip()
+        if not text:
+            continue
+        style_name = (para.style.name or "").lower() if para.style else ""
+        if style_name.startswith("heading"):
+            level_digits = "".join(ch for ch in style_name if ch.isdigit())
+            level = min(6, max(1, int(level_digits))) if level_digits else 2
+            blocks.append(f"{'#' * level} {text}")
+        else:
+            blocks.append(text)
+
+    for table_idx, table in enumerate(doc.tables, 1):
+        rows_md: list[str] = []
+        for row_idx, row in enumerate(table.rows):
+            cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
+            if not any(cells):
+                continue
+            rows_md.append("| " + " | ".join(cells) + " |")
+            if row_idx == 0:
+                rows_md.append("| " + " | ".join(["---"] * len(cells)) + " |")
+        if rows_md:
+            blocks.append(f"\n[表格 {table_idx}]\n" + "\n".join(rows_md))
+
+    content = "\n\n".join(blocks).strip()
+    if not content:
+        return []
+    return [Document(page_content=content, metadata={"source": abs_file_path, "file_type": "docx"})]
+
+
+def _load_pptx_with_python_pptx(abs_file_path: str) -> list[Document]:
+    """使用 python-pptx 按页解析 PPTX 文本、表格与演讲者备注"""
+    from pptx import Presentation
+
+    prs = Presentation(abs_file_path)
+    documents: list[Document] = []
+
+    for slide_idx, slide in enumerate(prs.slides, 1):
+        parts: list[str] = []
+        for shape in slide.shapes:
+            if shape.has_text_frame:
+                text = "\n".join(
+                    p.text.strip() for p in shape.text_frame.paragraphs if p.text.strip()
+                )
+                if text:
+                    parts.append(text)
+            if shape.has_table:
+                rows_md: list[str] = []
+                for row_idx, row in enumerate(shape.table.rows):
+                    cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
+                    if not any(cells):
+                        continue
+                    rows_md.append("| " + " | ".join(cells) + " |")
+                    if row_idx == 0:
+                        rows_md.append("| " + " | ".join(["---"] * len(cells)) + " |")
+                if rows_md:
+                    parts.append("\n".join(rows_md))
+
+        if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+            notes = slide.notes_slide.notes_text_frame.text.strip()
+            if notes:
+                parts.append(f"[演讲者备注]\n{notes}")
+
+        slide_content = "\n\n".join(parts).strip()
+        if slide_content:
+            documents.append(
+                Document(
+                    page_content=f"--- Slide {slide_idx} ---\n{slide_content}",
+                    metadata={"source": abs_file_path, "page": slide_idx, "file_type": "pptx"},
+                )
+            )
+
+    return documents
+
+
 async def word_loader(file_path: str) -> list[Document]:
     """
-    加载WORD文件内容
+    加载 WORD (.docx) 文件内容（优先 python-docx 提取段落与表格，失败回退 UnstructuredWordDocumentLoader）
     :param file_path: WORD文件路径
     :return: WORD文件内容
     """
-    abs_file_path = get_abstract_path(file_path) if not os.path.isabs(file_path) else file_path
-    try:
-        loader = TextLoader(abs_file_path, encoding='utf-8')
-        return await asyncio.to_thread(loader.load)
-    except Exception as e:
-        logger.error(f"【WORD文件加载】加载文件 {abs_file_path} 时出错: {e}")
-        return []
+    return await asyncio.to_thread(word_loader_sync, file_path)
+
 
 async def markdown_loader(file_path: str) -> list[Document]:
     """
@@ -160,17 +237,11 @@ async def markdown_loader(file_path: str) -> list[Document]:
 
 async def ppt_loader(file_path: str) -> list[Document]:
     """
-    加载PPT/PPTX文件内容
+    加载PPT/PPTX文件内容（优先 python-pptx 按页提取文本/表格/备注，失败回退 UnstructuredPowerPointLoader）
     :param file_path: PPT文件路径
     :return: PPT文件内容
     """
-    abs_file_path = get_abstract_path(file_path) if not os.path.isabs(file_path) else file_path
-    try:
-        loader = UnstructuredPowerPointLoader(abs_file_path, mode="single")
-        return await asyncio.to_thread(loader.load)
-    except Exception as e:
-        logger.error(f"【PPT文件加载】加载文件 {abs_file_path} 时出错: {e}")
-        return []
+    return await asyncio.to_thread(ppt_loader_sync, file_path)
 
 
 def get_file_md5_hex_sync(file_path: str) -> str:
@@ -244,13 +315,22 @@ def txt_loader_sync(file_path: str) -> list[Document]:
 
 def word_loader_sync(file_path: str) -> list[Document]:
     """
-    同步加载WORD文件内容（用于多线程场景）
+    同步加载 WORD (.docx) 文件内容（优先 python-docx，失败回退 UnstructuredWordDocumentLoader）
     :param file_path: WORD文件路径
     :return: WORD文件内容
     """
     abs_file_path = get_abstract_path(file_path) if not os.path.isabs(file_path) else file_path
     try:
-        loader = TextLoader(abs_file_path, encoding='utf-8')
+        docs = _load_docx_with_python_docx(abs_file_path)
+        if docs:
+            return docs
+    except Exception as e:
+        logger.warning(f"【WORD文件加载】python-docx 解析失败，尝试回退 Unstructured: {e}")
+
+    try:
+        from langchain_community.document_loaders import UnstructuredWordDocumentLoader
+
+        loader = UnstructuredWordDocumentLoader(abs_file_path, mode="single")
         return loader.load()
     except Exception as e:
         logger.error(f"【WORD文件加载】加载文件 {abs_file_path} 时出错: {e}")
@@ -274,11 +354,18 @@ def markdown_loader_sync(file_path: str) -> list[Document]:
 
 def ppt_loader_sync(file_path: str) -> list[Document]:
     """
-    同步加载PPT/PPTX文件内容（用于多线程场景）
+    同步加载 PPT/PPTX 文件内容（优先 python-pptx，失败回退 UnstructuredPowerPointLoader）
     :param file_path: PPT文件路径
     :return: PPT文件内容
     """
     abs_file_path = get_abstract_path(file_path) if not os.path.isabs(file_path) else file_path
+    try:
+        docs = _load_pptx_with_python_pptx(abs_file_path)
+        if docs:
+            return docs
+    except Exception as e:
+        logger.warning(f"【PPT文件加载】python-pptx 解析失败，尝试回退 Unstructured: {e}")
+
     try:
         loader = UnstructuredPowerPointLoader(abs_file_path, mode="single")
         return loader.load()

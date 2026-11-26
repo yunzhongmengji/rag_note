@@ -1,0 +1,111 @@
+{
+  "corpus": [
+    {
+      "id": "doc_01",
+      "source": "architecture.md",
+      "content": "本系统采用 FastAPI 作为异步 API 网关，通过 Celery 和 Redis 队列解耦耗时的多模态文档解析、向量化入库与知识图谱构建任务。"
+    },
+    {
+      "id": "doc_02",
+      "source": "dedup_design.md",
+      "content": "用户级去重机制在 MySQL 的 document_md5_records 表中通过 (user_id, md5) 联合唯一索引实现：同一用户重复上传相同内容会被 409 拦截，但不同用户上传相同文件互不干扰。"
+    },
+    {
+      "id": "doc_03",
+      "source": "multimodal_pdf.md",
+      "content": "PDF 多模态加载器基于 PyMuPDF 渲染页面截图，利用 pHash 感知哈希去重相似页面，并调用 Qwen-VL 视觉模型提取图表、流程图和扫描件中的视觉信息与正文融合。"
+    },
+    {
+      "id": "doc_04",
+      "source": "graphrag_spec.md",
+      "content": "轻量 GraphRAG 模块使用 NetworkX 有向图（DiGraph）按 user_id 隔离持久化为 graph.json 和 graph.graphml，每个节点和边记录 source_md5s 以便任务失败时按文档粒度精确回滚。"
+    },
+    {
+      "id": "doc_05",
+      "source": "hybrid_retrieval.md",
+      "content": "混合召回链路结合了 BM25 中英文双语关键词稀疏检索与 ChromaDB 向量稠密检索，并通过 RRF（倒数排名融合，常数 k=60）合并候选切片，兼顾专有名词精确匹配与语义泛化。"
+    },
+    {
+      "id": "doc_06",
+      "source": "rerank_fallback.md",
+      "content": "精排阶段使用 CrossEncoder（Qwen3-Reranker-0.6B）对混合召回的 Top-K 候选进行相关性打分；当 HyDE 超时、CrossEncoder 推理异常或图谱检索失败时，系统自动平滑降级回基础向量或 BM25 检索并记录降级日志。"
+    },
+    {
+      "id": "doc_07",
+      "source": "spaced_repetition.md",
+      "content": "笔记回顾模块采用艾宾浩斯遗忘曲线间隔数组 [1, 2, 4, 7, 15, 30] 天计算下次回顾时间，每次标记已回顾后递增 review_count 并更新 next_review_at。"
+    },
+    {
+      "id": "doc_08",
+      "source": "rollback_consistency.md",
+      "content": "当 Celery 文档入库任务在图谱构建或写库阶段失败时，回滚机制会自动删除 ChromaDB 中对应 user_id 与 md5 的向量切片、撤销 NetworkX 图谱增量并将 MySQL 任务状态标记为 rolled_back。"
+    },
+    {
+      "id": "doc_09",
+      "source": "docx_pptx_parser.md",
+      "content": "Word (.docx) 文件通过 python-docx 解析标题层级、正文段落和 Markdown 表格；PPTX 演示文稿通过 python-pptx 按页提取幻灯片文本、表格与演讲者备注。"
+    },
+    {
+      "id": "doc_10",
+      "source": "redis_security.md",
+      "content": "认证鉴权采用 HS256 签名的 JWT（有效期 24 小时），Payload 包含 user_id 与 jti；注销或改密时将 jti 写入 Redis 黑名单 blacklist:{jti} 防止令牌继续使用。"
+    }
+  ],
+  "samples": [
+    {
+      "id": "q_01",
+      "question": "系统如何保证同一用户不重复入库相同文件，同时不影响其他用户上传？",
+      "ground_truth": "在 MySQL 的 document_md5_records 表中建立 (user_id, md5) 联合唯一索引，上传时计算文件内容 MD5，同一用户重复上传返回 409 拦截，而不同用户上传相同文件互不影响。",
+      "reference_contexts": [
+        "用户级去重机制在 MySQL 的 document_md5_records 表中通过 (user_id, md5) 联合唯一索引实现：同一用户重复上传相同内容会被 409 拦截，但不同用户上传相同文件互不干扰。"
+      ],
+      "expected_doc_ids": ["doc_02"]
+    },
+    {
+      "id": "q_02",
+      "question": "PDF 中的图表和扫描页是如何提取并融合进知识库的？",
+      "ground_truth": "通过 PyMuPDF 将 PDF 页面渲染为截图，利用 pHash 感知哈希去重后调用 Qwen-VL 视觉模型理解图表、流程图和扫描页内容，再与文本块融合入库。",
+      "reference_contexts": [
+        "PDF 多模态加载器基于 PyMuPDF 渲染页面截图，利用 pHash 感知哈希去重相似页面，并调用 Qwen-VL 视觉模型提取图表、流程图和扫描件中的视觉信息与正文融合。"
+      ],
+      "expected_doc_ids": ["doc_03"]
+    },
+    {
+      "id": "q_03",
+      "question": "混合召回是如何合并 BM25 和 ChromaDB 向量检索结果的？",
+      "ground_truth": "使用 RRF（倒数排名融合，常数 k=60）合并 BM25 中英文双语关键词检索与 ChromaDB 向量检索的候选切片，同时兼顾精确词匹配与语义召回。",
+      "reference_contexts": [
+        "混合召回链路结合了 BM25 中英文双语关键词稀疏检索与 ChromaDB 向量稠密检索，并通过 RRF（倒数排名融合，常数 k=60）合并候选切片，兼顾专有名词精确匹配与语义泛化。"
+      ],
+      "expected_doc_ids": ["doc_05"]
+    },
+    {
+      "id": "q_04",
+      "question": "如果 CrossEncoder 重排异常或 HyDE 超时，系统会怎么降级？",
+      "ground_truth": "当 HyDE 超时、CrossEncoder 推理异常或图谱检索失败时，系统会自动平滑降级回基础向量或 BM25 检索，保留原排序返回结果并记录降级日志，保证接口高可用。",
+      "reference_contexts": [
+        "精排阶段使用 CrossEncoder（Qwen3-Reranker-0.6B）对混合召回的 Top-K 候选进行相关性打分；当 HyDE 超时、CrossEncoder 推理异常或图谱检索失败时，系统自动平滑降级回基础向量或 BM25 检索并记录降级日志。"
+      ],
+      "expected_doc_ids": ["doc_06"]
+    },
+    {
+      "id": "q_05",
+      "question": "NetworkX 轻量知识图谱如何做用户隔离以及失败回滚？",
+      "ground_truth": "NetworkX 有向图按 user_id 隔离持久化为 graph.json 和 graph.graphml，每个节点和边记录 source_md5s；当 Celery 入库失败时按文档 MD5 精确回滚对应节点、边以及 ChromaDB 向量切片。",
+      "reference_contexts": [
+        "轻量 GraphRAG 模块使用 NetworkX 有向图（DiGraph）按 user_id 隔离持久化为 graph.json 和 graph.graphml，每个节点和边记录 source_md5s 以便任务失败时按文档粒度精确回滚。",
+        "当 Celery 文档入库任务在图谱构建或写库阶段失败时，回滚机制会自动删除 ChromaDB 中对应 user_id 与 md5 的向量切片、撤销 NetworkX 图谱增量并将 MySQL 任务状态标记为 rolled_back。"
+      ],
+      "expected_doc_ids": ["doc_04", "doc_08"]
+    },
+    {
+      "id": "q_06",
+      "question": "Word 和 PPTX 文档分别使用什么方式解析？",
+      "ground_truth": "Word (.docx) 使用 python-docx 解析标题层级、正文段落和 Markdown 表格；PPTX 使用 python-pptx 按页提取幻灯片文本、表格和演讲者备注。",
+      "reference_contexts": [
+        "Word (.docx) 文件通过 python-docx 解析标题层级、正文段落和 Markdown 表格；PPTX 演示文稿通过 python-pptx 按页提取幻灯片文本、表格与演讲者备注。"
+      ],
+      "expected_doc_ids": ["doc_09"]
+    }
+  ]
+}
